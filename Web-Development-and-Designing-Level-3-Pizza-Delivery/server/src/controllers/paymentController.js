@@ -3,6 +3,30 @@ const Order = require('../models/Order');
 const { sendSuccess, sendError } = require('../utils/apiResponse');
 const logger = require('../utils/logger');
 
+// Treat empty values and obvious placeholder/dummy values as "not configured".
+// Real Razorpay keys look like `rzp_test_xxxxxxxxxxxxxx` / `rzp_live_xxxxxxxxxxxxxx`
+// and never contain these markers.
+const isPlaceholderValue = (value) => {
+  if (!value) return true;
+  const v = String(value).toLowerCase();
+  return (
+    v.includes('your_key') ||
+    v.includes('your_razorpay') ||
+    v.includes('your_webhook') ||
+    v.includes('dummy') ||
+    v.includes('placeholder')
+  );
+};
+
+// Constant-time comparison for hex signatures (lengths must match first)
+const signaturesMatch = (expectedHex, actualHex) => {
+  if (!expectedHex || !actualHex) return false;
+  const expected = Buffer.from(expectedHex);
+  const actual = Buffer.from(String(actualHex));
+  if (expected.length !== actual.length) return false;
+  return crypto.timingSafeEqual(expected, actual);
+};
+
 // Lazily instantiate Razorpay to avoid crashing when credentials are missing
 let razorpayInstance = null;
 const getRazorpay = () => {
@@ -10,7 +34,7 @@ const getRazorpay = () => {
     const keyId = process.env.RAZORPAY_KEY_ID;
     const keySecret = process.env.RAZORPAY_KEY_SECRET;
 
-    if (!keyId || !keySecret || keyId.includes('your_key') || keySecret.includes('your_razorpay')) {
+    if (isPlaceholderValue(keyId) || isPlaceholderValue(keySecret)) {
       return null;
     }
 
@@ -58,15 +82,32 @@ const createPaymentOrder = async (req, res, next) => {
     // Amount in paise (smallest Indian currency unit)
     const amountInPaise = Math.round(order.totalAmount * 100);
 
-    const razorpayOrder = await razorpay.orders.create({
-      amount: amountInPaise,
-      currency: 'INR',
-      receipt: order.orderNumber,
-      notes: {
-        orderId: order._id.toString(),
-        customerEmail: req.user.email,
-      },
-    });
+    let razorpayOrder;
+    try {
+      razorpayOrder = await razorpay.orders.create({
+        amount: amountInPaise,
+        currency: 'INR',
+        receipt: order.orderNumber,
+        notes: {
+          orderId: order._id.toString(),
+          customerEmail: req.user.email,
+        },
+      });
+    } catch (sdkError) {
+      // The Razorpay SDK throws plain objects shaped { statusCode, error: { code, description } }
+      // with NO .message — translate them into a clear API error instead of leaking
+      // a misleading status (e.g. Razorpay's 401) with "Internal server error".
+      const description =
+        sdkError?.error?.description || sdkError?.message || 'Unknown Razorpay error';
+      logger.error(
+        `Razorpay create-order failed for ${order.orderNumber}: [${sdkError?.statusCode || '?'}] ${description}`
+      );
+      return sendError(
+        res,
+        `Razorpay could not create a payment order: ${description}. Please verify RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in server/.env.`,
+        502
+      );
+    }
 
     // Save Razorpay order ID to our order record
     order.razorpayOrderId = razorpayOrder.id;
@@ -96,7 +137,7 @@ const verifyPayment = async (req, res, next) => {
     const { razorpayOrderId, razorpayPaymentId, razorpaySignature, orderId } = req.body;
 
     const keySecret = process.env.RAZORPAY_KEY_SECRET;
-    if (!keySecret || keySecret.includes('your_razorpay')) {
+    if (isPlaceholderValue(keySecret)) {
       return sendError(res, 'Payment verification is not configured.', 503);
     }
 
@@ -106,7 +147,7 @@ const verifyPayment = async (req, res, next) => {
       .update(`${razorpayOrderId}|${razorpayPaymentId}`)
       .digest('hex');
 
-    if (expectedSignature !== razorpaySignature) {
+    if (!signaturesMatch(expectedSignature, razorpaySignature)) {
       logger.warn(`Payment signature mismatch for order ${orderId}`);
       return sendError(res, 'Payment verification failed. Signature mismatch.', 400);
     }
@@ -154,20 +195,23 @@ const verifyPayment = async (req, res, next) => {
 const handleWebhook = async (req, res, next) => {
   try {
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
-    if (!webhookSecret || webhookSecret.includes('your_webhook')) {
+    if (isPlaceholderValue(webhookSecret)) {
       logger.warn('Webhook received but RAZORPAY_WEBHOOK_SECRET is not configured.');
       return res.status(200).json({ received: true });
     }
 
     const signature = req.headers['x-razorpay-signature'];
-    const body = JSON.stringify(req.body);
+    // Signature must be verified against the EXACT raw payload Razorpay sent.
+    // Re-serializing the parsed JSON can change key order/whitespace and break
+    // verification, so the route stores the raw body string on req.rawBody.
+    const body = req.rawBody || JSON.stringify(req.body);
 
     const expectedSignature = crypto
       .createHmac('sha256', webhookSecret)
       .update(body)
       .digest('hex');
 
-    if (expectedSignature !== signature) {
+    if (!signaturesMatch(expectedSignature, signature)) {
       logger.warn('Webhook signature verification failed.');
       return res.status(400).json({ error: 'Invalid webhook signature' });
     }

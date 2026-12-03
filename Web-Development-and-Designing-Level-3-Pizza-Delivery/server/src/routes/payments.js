@@ -9,9 +9,15 @@ const {
 
 // Webhook must receive raw body for signature verification
 router.post('/webhook', express.raw({ type: 'application/json' }), (req, res, next) => {
-  // Parse raw buffer back to JSON object for our handler
+  // Preserve the exact raw payload for HMAC verification, then parse it
+  // back to a JSON object for our handler
   if (Buffer.isBuffer(req.body)) {
-    req.body = JSON.parse(req.body.toString());
+    req.rawBody = req.body.toString('utf8');
+    try {
+      req.body = JSON.parse(req.rawBody);
+    } catch (parseError) {
+      return res.status(400).json({ error: 'Invalid JSON payload' });
+    }
   }
   next();
 }, handleWebhook);

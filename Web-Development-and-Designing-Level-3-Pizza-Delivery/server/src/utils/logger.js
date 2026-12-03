@@ -26,8 +26,10 @@ const logger = winston.createLogger({
   ],
 });
 
-// In production, also log to a file (but never log secrets)
-if (process.env.NODE_ENV === 'production') {
+// In production, also log to a file (but never log secrets).
+// Skipped on Vercel: serverless filesystems are read-only, so file
+// transports would fail there — console logging is captured by Vercel.
+if (process.env.NODE_ENV === 'production' && !process.env.VERCEL) {
   logger.add(
     new winston.transports.File({
       filename: path.join(__dirname, '../../logs/error.log'),
